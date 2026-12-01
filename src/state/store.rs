@@ -262,6 +262,7 @@ pub struct AttendanceRecord {
     pub has_balance: bool,
     pub picked_up_by: Option<String>,
     pub consumption_cents: i64,
+    pub extra_surcharge_cents: i64,
     /// Cantidad de tickets físicos recibidos (almacenada por separado del importe).
     pub tickets_count: u32,
     /// Valor unitario del ticket al momento de la confirmación.
@@ -1155,6 +1156,7 @@ impl DiningLedger {
         let AttendanceSummary {
             breakfasts,
             lunches,
+            surcharge_cents,
             consumption_cents,
             ticket_unit_cents,
             ticket_amount_cents,
@@ -1257,6 +1259,7 @@ impl DiningLedger {
             has_balance: true,
             picked_up_by,
             consumption_cents,
+            extra_surcharge_cents: surcharge_cents,
             tickets_count,
             ticket_unit_cents,
             ticket_amount_cents,
@@ -2028,6 +2031,7 @@ mod tests {
                 idempotency_key: "tkt-1".into(),
                 pensioner_id: PensionerId(1002),
                 items: vec![],
+                extra_surcharge_cents: 0,
                 picked_up_by: None,
                 tickets_count: 2,
                 source: SelectionSource::GlobalSearch,
@@ -2082,8 +2086,10 @@ mod tests {
                 items: vec![ConsumptionItem {
                     meal: Meal::Breakfast,
                     menu: Menu::Economic,
+                    dish_name: None,
                     portions: 1,
                 }],
+                extra_surcharge_cents: 0,
                 picked_up_by: None,
                 tickets_count: 1,
                 source: SelectionSource::ManualSearch,
@@ -2106,14 +2112,17 @@ mod tests {
                     ConsumptionItem {
                         meal: Meal::Breakfast,
                         menu: Menu::Economic,
+                        dish_name: None,
                         portions: 1,
                     },
                     ConsumptionItem {
                         meal: Meal::Lunch,
                         menu: Menu::Economic,
+                        dish_name: None,
                         portions: 1,
                     },
                 ],
+                extra_surcharge_cents: 0,
                 picked_up_by: None,
                 tickets_count: 2,
                 source: SelectionSource::GlobalSearch,

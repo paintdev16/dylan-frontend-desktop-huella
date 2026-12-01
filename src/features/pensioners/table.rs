@@ -2,8 +2,11 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     component::{
-        IconName, StyledExt as _, h_flex,
+        IconName, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
         label::Label,
+        menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, ColumnSort, TableDelegate, TableState},
         v_flex,
     },
@@ -14,12 +17,13 @@ use gpui_kit::{
 use crate::{
     components::button::AppButton,
     state::session::PensionerPermissions,
-    theme::{ActiveDylanTheme as _, Spacing, Typography},
+    theme::{ActiveDylanTheme as _, Radii, Spacing, Typography},
 };
 
 use super::{
     PensionersEvent, PensionersView, account_status, fingerprint_status,
     model::{Pensioner, PensionerId, format_soles},
+    pensioner_initials,
 };
 
 pub(super) struct PensionersTable {
@@ -27,7 +31,7 @@ pub(super) struct PensionersTable {
     rows: Vec<Pensioner>,
     permissions: PensionerPermissions,
     sort: (usize, ColumnSort),
-    visible_balances: HashSet<(PensionerId, usize)>,
+    visible_balances: HashSet<PensionerId>,
 }
 
 impl PensionersTable {
@@ -78,128 +82,131 @@ impl PensionersTable {
 
     fn actions(&self, pensioner: &Pensioner) -> impl IntoElement {
         let id = pensioner.id;
+        let active = pensioner.active;
+        let can_update = self.permissions.update;
+        let can_enroll = self.permissions.enroll && pensioner.can_enroll_fingerprint();
+        let has_menu = can_update || can_enroll;
         let owner = self.owner.clone();
-        let edit_owner = owner.clone();
-        let status_owner = owner.clone();
-        let enrollment_owner = owner.clone();
+        let menu_owner = owner.clone();
+
         h_flex()
+            .items_center()
             .gap(Spacing::XS)
             .child(
                 AppButton::new(("pensioner-detail", id.0 as usize))
                     .secondary()
                     .xsmall()
-                    .label("Detalle")
+                    .label("Ver ficha")
                     .on_click(move |_, _, cx| {
                         let _ = owner.update(cx, |_, cx| cx.emit(PensionersEvent::Selected(id)));
                     }),
             )
-            .when(self.permissions.update, |actions| {
-                actions
-                    .child(
-                        AppButton::new(("pensioner-edit", id.0 as usize))
-                            .tertiary()
-                            .xsmall()
-                            .label("Editar")
-                            .on_click(move |_, window, cx| {
-                                let _ = edit_owner
-                                    .update(cx, |view, cx| view.open_editor(Some(id), window, cx));
-                            }),
-                    )
-                    .child(
-                        AppButton::new(("pensioner-status", id.0 as usize))
-                            .tertiary()
-                            .xsmall()
-                            .label(if pensioner.active {
-                                "Desactivar"
-                            } else {
-                                "Activar"
-                            })
-                            .on_click(move |_, window, cx| {
-                                let _ = status_owner
-                                    .update(cx, |view, cx| view.confirm_status(id, window, cx));
-                            }),
-                    )
+            .when(has_menu, |actions| {
+                actions.child(
+                    Button::new(("pensioner-more", id.0 as usize))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label("Más acciones")
+                        .tooltip("Más acciones")
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                            if can_update {
+                                let edit_owner = menu_owner.clone();
+                                menu = menu.item(PopupMenuItem::new("Editar datos").on_click(
+                                    move |_, window, cx| {
+                                        let _ = edit_owner.update(cx, |view, cx| {
+                                            view.open_editor(Some(id), window, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            if can_enroll {
+                                let enroll_owner = menu_owner.clone();
+                                menu = menu.item(PopupMenuItem::new("Registrar huella").on_click(
+                                    move |_, _, cx| {
+                                        let _ = enroll_owner.update(cx, |_, cx| {
+                                            cx.emit(PensionersEvent::OpenEnrollment(id))
+                                        });
+                                    },
+                                ));
+                            }
+                            if can_update {
+                                let status_owner = menu_owner.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(if active {
+                                        "Desactivar pensionista"
+                                    } else {
+                                        "Activar pensionista"
+                                    })
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = status_owner.update(cx, |view, cx| {
+                                                view.confirm_status(id, window, cx)
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                )
             })
-            .when(
-                self.permissions.enroll && pensioner.can_enroll_fingerprint(),
-                |actions| {
-                    actions.child(
-                        AppButton::new(("pensioner-fingerprint", id.0 as usize))
-                            .tertiary()
-                            .xsmall()
-                            .label("Huella")
-                            .tooltip("Registrar huella")
-                            .on_click(move |_, _, cx| {
-                                let _ = enrollment_owner.update(cx, |_, cx| {
-                                    cx.emit(PensionersEvent::OpenEnrollment(id))
-                                });
-                            }),
-                    )
-                },
-            )
     }
 
     fn balance_cell(
         &self,
         pensioner: &Pensioner,
-        column: usize,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let key = (pensioner.id, column);
-        let visible = self.visible_balances.contains(&key);
-        let cents = if column == 4 {
-            pensioner.credit_cents()
+        let id = pensioner.id;
+        let visible = self.visible_balances.contains(&id);
+        let balance = pensioner.balance_cents;
+        let palette = cx.dylan_theme().palette;
+        let color = if balance < 0 {
+            palette.error.foreground
         } else {
-            pensioner.debt_cents()
-        };
-        let tone = if column == 4 {
-            cx.dylan_theme().palette.success
-        } else {
-            cx.dylan_theme().palette.error
+            palette.success.foreground
         };
         h_flex()
             .items_center()
             .gap(Spacing::XS)
             .child(
                 Label::new(if visible {
-                    format_soles(cents)
+                    format_soles(balance)
                 } else {
                     "••••".to_owned()
                 })
-                .text_color(tone.foreground),
+                .font_medium()
+                .text_color(color),
             )
             .child(
-                AppButton::new(if column == 4 {
-                    "show-credit"
-                } else {
-                    "show-debt"
-                })
-                .xsmall()
-                .tertiary()
-                .icon(if visible {
-                    IconName::EyeOff
-                } else {
-                    IconName::Eye
-                })
-                .tooltip(if visible {
-                    "Ocultar importe"
-                } else {
-                    "Mostrar importe"
-                })
-                .on_click(cx.listener(move |table, _, _, cx| {
-                    let balances = &mut table.delegate_mut().visible_balances;
-                    if !balances.remove(&key) {
-                        balances.insert(key);
-                    }
-                    cx.notify();
-                })),
+                AppButton::new(("toggle-balance", id.0 as usize))
+                    .xsmall()
+                    .tertiary()
+                    .icon(if visible {
+                        IconName::EyeOff
+                    } else {
+                        IconName::Eye
+                    })
+                    .tooltip(if visible {
+                        "Ocultar importe"
+                    } else {
+                        "Mostrar importe"
+                    })
+                    .on_click(cx.listener(move |table, _, _, cx| {
+                        let balances = &mut table.delegate_mut().visible_balances;
+                        if !balances.remove(&id) {
+                            balances.insert(id);
+                        }
+                        cx.notify();
+                    })),
             )
     }
 }
 
 impl TableDelegate for PensionersTable {
     fn columns_count(&self, _: &App) -> usize {
-        7
+        6
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -208,13 +215,12 @@ impl TableDelegate for PensionersTable {
 
     fn column(&self, index: usize, _: &App) -> Column {
         let (key, title, width) = [
-            ("name", "Nombre completo", 215.),
-            ("phone", "Celular", 116.),
-            ("active", "Estado", 100.),
-            ("fingerprint", "Huella", 110.),
-            ("credit", "A favor", 110.),
-            ("debt", "En contra", 110.),
-            ("actions", "Acciones", 250.),
+            ("name", "Nombre completo", 270.),
+            ("phone", "Celular", 130.),
+            ("active", "Estado", 115.),
+            ("fingerprint", "Huella", 130.),
+            ("balance", "Saldo", 145.),
+            ("actions", "Acciones", 160.),
         ][index];
         let column = Column::new(key, title).width(px(width));
         if index < 4 { column.sortable() } else { column }
@@ -240,27 +246,66 @@ impl TableDelegate for PensionersTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let pensioner = &self.rows[row];
-        let muted = cx.dylan_theme().palette.muted_foreground;
+        let palette = cx.dylan_theme().palette;
         match column {
-            0 => v_flex()
-                .min_w_0()
-                .child(
-                    Label::new(pensioner.full_name.clone())
-                        .font_medium()
-                        .truncate(),
-                )
-                .child(
-                    Label::new(pensioner.code())
-                        .text_size(Typography::XS)
-                        .text_color(muted),
-                )
-                .into_any_element(),
-            1 => {
-                Label::new(pensioner.phone.as_deref().unwrap_or("—").to_owned()).into_any_element()
+            0 => {
+                let subtitle = if pensioner.dni.is_empty() {
+                    pensioner.code()
+                } else {
+                    format!("{} · DNI {}", pensioner.code(), pensioner.dni)
+                };
+                h_flex()
+                    .items_center()
+                    .gap(Spacing::SM)
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(px(30.0))
+                            .rounded(Radii::FULL)
+                            .bg(palette.neutral.tint)
+                            .border_1()
+                            .border_color(palette.neutral.border)
+                            .child(
+                                Label::new(pensioner_initials(&pensioner.full_name))
+                                    .text_size(Typography::XS)
+                                    .font_bold()
+                                    .text_color(palette.neutral.foreground),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                Label::new(pensioner.full_name.clone())
+                                    .text_size(Typography::SM)
+                                    .font_semibold()
+                                    .text_color(palette.foreground)
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(subtitle)
+                                    .text_size(Typography::XS)
+                                    .text_color(palette.muted_foreground)
+                                    .truncate(),
+                            ),
+                    )
+                    .into_any_element()
             }
+            1 => Label::new(pensioner.phone.as_deref().unwrap_or("—").to_owned())
+                .text_size(Typography::SM)
+                .text_color(if pensioner.phone.is_some() {
+                    palette.foreground
+                } else {
+                    palette.muted_foreground
+                })
+                .into_any_element(),
             2 => account_status(pensioner).into_any_element(),
             3 => fingerprint_status(pensioner).into_any_element(),
-            4 | 5 => self.balance_cell(pensioner, column, cx).into_any_element(),
+            4 => self.balance_cell(pensioner, cx).into_any_element(),
             _ => self.actions(pensioner).into_any_element(),
         }
     }

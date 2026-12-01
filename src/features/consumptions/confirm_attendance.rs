@@ -10,6 +10,7 @@ pub struct AttendanceRequest {
     pub idempotency_key: String,
     pub pensioner_id: PensionerId,
     pub items: Vec<ConsumptionItem>,
+    pub extra_surcharge_cents: i64,
     pub picked_up_by: Option<String>,
     pub tickets_count: u32,
     pub source: SelectionSource,
@@ -23,6 +24,7 @@ pub struct AttendanceRequest {
 pub struct AttendanceSummary {
     pub breakfasts: u32,
     pub lunches: u32,
+    pub surcharge_cents: i64,
     pub consumption_cents: i64,
     pub ticket_unit_cents: i64,
     pub ticket_amount_cents: i64,
@@ -37,22 +39,45 @@ impl AttendanceSummary {
         tickets: u32,
         ticket_unit_cents: i64,
     ) -> Result<Self, AttendanceError> {
-        Self::calculate_with_prices(
+        Self::calculate_with_prices_and_surcharge(
             balance,
             items,
             tickets,
             ticket_unit_cents,
+            0,
             Meal::economic_price,
         )
     }
 
-    pub fn calculate_with_prices(
+    #[cfg(test)]
+    pub fn calculate_with_surcharge(
         balance: i64,
         items: &[ConsumptionItem],
         tickets: u32,
         ticket_unit_cents: i64,
+        extra_surcharge_cents: i64,
+    ) -> Result<Self, AttendanceError> {
+        Self::calculate_with_prices_and_surcharge(
+            balance,
+            items,
+            tickets,
+            ticket_unit_cents,
+            extra_surcharge_cents,
+            Meal::economic_price,
+        )
+    }
+
+    pub fn calculate_with_prices_and_surcharge(
+        balance: i64,
+        items: &[ConsumptionItem],
+        tickets: u32,
+        ticket_unit_cents: i64,
+        extra_surcharge_cents: i64,
         economic_price: impl Fn(Meal) -> i64,
     ) -> Result<Self, AttendanceError> {
+        if extra_surcharge_cents < 0 {
+            return Err(AttendanceError::InvalidItem);
+        }
         let mut breakfasts = 0u32;
         let mut lunches = 0u32;
         let mut consumption_cents = 0i64;
@@ -81,6 +106,9 @@ impl AttendanceSummary {
         breakfasts
             .checked_add(lunches)
             .ok_or(AttendanceError::AmountOverflow)?;
+        consumption_cents = consumption_cents
+            .checked_add(extra_surcharge_cents)
+            .ok_or(AttendanceError::AmountOverflow)?;
 
         if tickets > 0 && ticket_unit_cents <= 0 {
             return Err(AttendanceError::InvalidTicketValue);
@@ -98,6 +126,7 @@ impl AttendanceSummary {
         Ok(Self {
             breakfasts,
             lunches,
+            surcharge_cents: extra_surcharge_cents,
             consumption_cents,
             ticket_unit_cents,
             ticket_amount_cents,
@@ -196,11 +225,12 @@ pub fn confirm_attendance(
     }
 
     let ticket_unit_cents = ledger.ticket_value_cents();
-    let summary = AttendanceSummary::calculate(
+    let summary = AttendanceSummary::calculate_with_surcharge(
         pensioner.balance_cents,
         &request.items,
         request.tickets_count,
         ticket_unit_cents,
+        request.extra_surcharge_cents,
     )?;
     let limit = AttendanceError::AmountOverflow;
     ledger
@@ -246,12 +276,56 @@ mod tests {
             idempotency_key: key.to_string(),
             pensioner_id,
             items: vec![],
+            extra_surcharge_cents: 0,
             picked_up_by: None,
             tickets_count: 0,
             source: SelectionSource::GlobalSearch,
             operator_name: "Operador Demo".into(),
             can_register_attendance: true,
         }
+    }
+
+    #[test]
+    fn excess_portion_surcharge_adds_one_sol_per_portion_from_third_onward() {
+        use super::super::order::excess_portion_surcharge_cents;
+
+        assert_eq!(excess_portion_surcharge_cents(1), Some(0));
+        assert_eq!(excess_portion_surcharge_cents(2), Some(0));
+        assert_eq!(excess_portion_surcharge_cents(3), Some(100));
+        assert_eq!(excess_portion_surcharge_cents(4), Some(200));
+        assert_eq!(excess_portion_surcharge_cents(5), Some(300));
+
+        let economic_four = [ConsumptionItem {
+            meal: Meal::Lunch,
+            menu: Menu::Economic,
+            dish_name: None,
+            portions: 4,
+        }];
+        let with_surcharge = AttendanceSummary::calculate_with_prices_and_surcharge(
+            0,
+            &economic_four,
+            0,
+            DEFAULT_TICKET_VALUE_CENTS,
+            excess_portion_surcharge_cents(4).unwrap(),
+            |_| 1_000,
+        )
+        .unwrap();
+        assert_eq!(with_surcharge.surcharge_cents, 200);
+        assert_eq!(with_surcharge.consumption_cents, 4_200);
+        assert_eq!(with_surcharge.projected_balance_cents, -4_200);
+
+        let without_surcharge = AttendanceSummary::calculate_with_prices_and_surcharge(
+            0,
+            &economic_four,
+            0,
+            DEFAULT_TICKET_VALUE_CENTS,
+            0,
+            |_| 1_000,
+        )
+        .unwrap();
+        assert_eq!(without_surcharge.surcharge_cents, 0);
+        assert_eq!(without_surcharge.consumption_cents, 4_000);
+        assert_eq!(without_surcharge.projected_balance_cents, -4_000);
     }
 
     #[test]
@@ -274,6 +348,7 @@ mod tests {
                 ConsumptionItem {
                     meal,
                     menu,
+                    dish_name: None,
                     portions,
                 },
             )
@@ -333,6 +408,7 @@ mod tests {
             menu: Menu::Special {
                 unit_cents: i64::MAX,
             },
+            dish_name: None,
             portions: 2,
         });
         assert_eq!(
@@ -359,11 +435,13 @@ mod tests {
         req.items.push(ConsumptionItem {
             meal: Meal::Breakfast,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
         req.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
 
@@ -422,11 +500,13 @@ mod tests {
         req.items.push(ConsumptionItem {
             meal: Meal::Breakfast,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
         req.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
         req.tickets_count = 2;
@@ -472,6 +552,7 @@ mod tests {
         req.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 2,
         });
         req.tickets_count = 1;
@@ -498,6 +579,7 @@ mod tests {
         retry.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 2,
         });
         retry.tickets_count = 1;
@@ -520,6 +602,7 @@ mod tests {
         unauthorized.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
         unauthorized.can_register_attendance = false;
@@ -533,6 +616,7 @@ mod tests {
         first.items.push(ConsumptionItem {
             meal: Meal::Lunch,
             menu: Menu::Economic,
+            dish_name: None,
             portions: 1,
         });
         first.tickets_count = 1;

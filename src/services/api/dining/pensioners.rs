@@ -85,7 +85,7 @@ struct HistoryData {
     payments: Option<Page<PensionerPayment>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct PensionerPayment {
     id: u64,
     #[serde(rename = "type")]

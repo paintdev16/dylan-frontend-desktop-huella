@@ -6,7 +6,7 @@ mod cash;
 mod pensioners;
 mod reports;
 pub use cash::CashSnapshot;
-pub use pensioners::PensionerHistory;
+pub use pensioners::{PensionerHistory, PensionerPayment};
 pub use reports::{DailyActivity, DashboardData};
 
 use super::{ApiClient, ApiError};
@@ -186,6 +186,7 @@ impl DiningApi {
             ticket_value_cents: row.ticket_value_cents,
             breakfast_price_cents: row.breakfast_price_cents,
             lunch_price_cents: row.lunch_price_cents,
+            special_dishes: row.special_dishes,
         })
     }
 
@@ -250,21 +251,50 @@ fn attendance_payload(draft: &AttendanceRequest) -> Value {
         SelectionSource::ManualSearch => "manual_search",
         SelectionSource::BiometricMatch => "biometric_match",
     };
-    let items: Vec<_> = draft.items.iter().map(|item| {
-        let meal = match item.meal { Meal::Breakfast => "breakfast", Meal::Lunch => "lunch" };
-        match item.menu {
-            Menu::Economic => json!({ "meal": meal, "menu_type": "economic", "portions": item.portions }),
-            Menu::Special { unit_cents } => json!({ "meal": meal, "menu_type": "special", "portions": item.portions, "unit_price_cents": unit_cents }),
-        }
-    }).collect();
-    json!({
+    let items: Vec<_> = draft
+        .items
+        .iter()
+        .map(|item| {
+            let meal = match item.meal {
+                Meal::Breakfast => "breakfast",
+                Meal::Lunch => "lunch",
+            };
+            match item.menu {
+                Menu::Economic => {
+                    json!({ "meal": meal, "menu_type": "economic", "portions": item.portions })
+                }
+                Menu::Special { unit_cents } => {
+                    let mut entry = json!({
+                        "meal": meal,
+                        "menu_type": "special",
+                        "portions": item.portions,
+                        "unit_price_cents": unit_cents,
+                    });
+                    if let Some(dish_name) = item
+                        .dish_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        entry["dish_name"] = json!(dish_name);
+                    }
+                    entry
+                }
+            }
+        })
+        .collect();
+    let mut payload = json!({
         "idempotency_key": draft.idempotency_key,
         "pensioner_id": draft.pensioner_id.0,
         "source": source,
         "items": items,
         "picked_up_by": draft.picked_up_by,
         "tickets_count": draft.tickets_count,
-    })
+    });
+    if draft.extra_surcharge_cents > 0 {
+        payload["extra_surcharge_cents"] = json!(draft.extra_surcharge_cents);
+    }
+    payload
 }
 
 #[derive(Deserialize)]
@@ -283,12 +313,20 @@ struct PageMeta {
     last_page: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SpecialDish {
+    pub id: u64,
+    pub name: String,
+    pub price_cents: i64,
+}
+
 pub struct AttendanceContext {
     pub pensioner: Pensioner,
     pub cash_open: bool,
     pub ticket_value_cents: i64,
     breakfast_price_cents: i64,
     lunch_price_cents: i64,
+    pub special_dishes: Vec<SpecialDish>,
 }
 
 impl AttendanceContext {
@@ -308,6 +346,8 @@ struct AttendanceContextData {
     ticket_value_cents: i64,
     breakfast_price_cents: i64,
     lunch_price_cents: i64,
+    #[serde(default)]
+    special_dishes: Vec<SpecialDish>,
 }
 
 #[derive(Deserialize)]
@@ -368,6 +408,8 @@ enum ApiMenu {
 struct AttendanceItemData {
     meal: ApiMeal,
     menu_type: ApiMenu,
+    #[serde(default)]
+    dish_name: Option<String>,
     portions: u32,
     unit_price_cents: i64,
 }
@@ -387,6 +429,8 @@ pub struct AttendanceData {
     items: Vec<AttendanceItemData>,
     picked_up_by: Option<String>,
     consumption_cents: Option<i64>,
+    #[serde(default)]
+    extra_surcharge_cents: i64,
     tickets_count: Option<u32>,
     #[serde(default)]
     ticket_unit_cents: i64,
@@ -434,11 +478,16 @@ impl TryFrom<AttendanceData> for AttendanceRecord {
                             unit_cents: item.unit_price_cents,
                         },
                     },
+                    dish_name: item
+                        .dish_name
+                        .map(|name| name.trim().to_owned())
+                        .filter(|name| !name.is_empty()),
                     portions: item.portions,
                 })
                 .collect(),
             picked_up_by: row.picked_up_by,
             consumption_cents: row.consumption_cents.unwrap_or_default(),
+            extra_surcharge_cents: row.extra_surcharge_cents,
             tickets_count: row.tickets_count.unwrap_or_default(),
             ticket_unit_cents: row.ticket_unit_cents,
             ticket_amount_cents: row.ticket_amount_cents,
@@ -564,17 +613,20 @@ mod tests {
                 idempotency_key: KEY.into(),
                 pensioner_id: PensionerId(7),
                 tickets_count: 0,
+                extra_surcharge_cents: 0,
                 picked_up_by: None,
                 source: SelectionSource::GlobalSearch,
                 items: vec![
                     ConsumptionItem {
                         meal: Meal::Lunch,
                         menu: Menu::Economic,
+                        dish_name: None,
                         portions: 1,
                     },
                     ConsumptionItem {
                         meal: Meal::Lunch,
                         menu: Menu::Special { unit_cents: 1200 },
+                        dish_name: Some("Lomo saltado".into()),
                         portions: 1,
                     },
                 ],
@@ -600,5 +652,72 @@ mod tests {
         assert!(record.has_consumptions);
         assert!(!record.has_payments);
         assert!(!record.has_balance);
+    }
+
+    #[test]
+    fn parses_special_dishes_in_attendance_context_and_sends_dish_name_and_surcharge() {
+        let context: super::Data<super::AttendanceContextData> = serde_json::from_value(json!({
+            "data": {
+                "pensioner": {
+                    "id": 7, "full_name": "Rosa", "active": true, "fingerprint_enrolled": true
+                },
+                "cash_open": true,
+                "balance_cents": 0,
+                "ticket_value_cents": 1000,
+                "breakfast_price_cents": 800,
+                "lunch_price_cents": 1000,
+                "special_dishes": [
+                    { "id": 1, "name": "Lomo saltado", "price_cents": 1600 },
+                    { "id": 2, "name": "Ají de gallina", "price_cents": 1400 }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(context.data.special_dishes.len(), 2);
+        assert_eq!(context.data.special_dishes[0].name, "Lomo saltado");
+        assert_eq!(context.data.special_dishes[0].price_cents, 1600);
+
+        let payload = super::attendance_payload(&AttendanceRequest {
+            idempotency_key: KEY.into(),
+            pensioner_id: PensionerId(7),
+            items: vec![
+                ConsumptionItem {
+                    meal: Meal::Lunch,
+                    menu: Menu::Economic,
+                    dish_name: None,
+                    portions: 2,
+                },
+                ConsumptionItem {
+                    meal: Meal::Lunch,
+                    menu: Menu::Special { unit_cents: 1600 },
+                    dish_name: Some("Lomo saltado".into()),
+                    portions: 1,
+                },
+            ],
+            extra_surcharge_cents: 100,
+            picked_up_by: None,
+            tickets_count: 0,
+            source: SelectionSource::GlobalSearch,
+            operator_name: String::new(),
+            can_register_attendance: true,
+        });
+        assert_eq!(payload["extra_surcharge_cents"], 100);
+        assert_eq!(payload["items"][1]["dish_name"], "Lomo saltado");
+        assert!(payload["items"][0].get("dish_name").is_none());
+
+        let parsed: AttendanceData = serde_json::from_value(json!({
+            "id": 50, "pensioner_id": 7, "pensioner_code": "P-7", "pensioner_name": "Rosa",
+            "operator_name": "Caja", "source": "global_search", "service_date": "2026-12-01",
+            "recorded_at": "2026-12-01T17:00:00.000Z", "consumption_cents": 3700,
+            "extra_surcharge_cents": 100, "lunches": 3,
+            "items": [{
+                "meal": "lunch", "menu_type": "special", "dish_name": "Lomo saltado",
+                "portions": 1, "unit_price_cents": 1600, "subtotal_cents": 1600
+            }]
+        }))
+        .unwrap();
+        let record = AttendanceRecord::try_from(parsed).unwrap();
+        assert_eq!(record.extra_surcharge_cents, 100);
+        assert_eq!(record.items[0].dish_name.as_deref(), Some("Lomo saltado"));
     }
 }

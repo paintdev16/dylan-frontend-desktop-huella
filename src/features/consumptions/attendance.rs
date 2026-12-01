@@ -2,7 +2,7 @@ use chrono::{Local, Timelike as _};
 use gpui_kit::{
     base::FocusTrapElement as _,
     component::{
-        IconName, Selectable as _, Sizable as _, StyledExt as _,
+        Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
         alert::Alert,
         button::{Button, ButtonGroup, ButtonVariants as _},
         combobox::{Combobox, ComboboxEvent, ComboboxState},
@@ -19,12 +19,17 @@ use gpui_kit::{
 };
 
 use crate::{
-    components::{button::AppButton, loading},
+    components::{
+        button::AppButton,
+        loading,
+        status_badge::{StatusBadge, StatusTone},
+    },
     features::pensioners::{
         SelectionSource,
         model::{PensionerId, format_soles, matches_search_terms, normalize_text},
+        pensioner_initials,
     },
-    services::api::dining::{AttendanceContext, confirmation_uncertain},
+    services::api::dining::{AttendanceContext, SpecialDish, confirmation_uncertain},
     state::{
         session::SessionState,
         store::{AttendanceRecord, ComedorStore, DataLoad, parse_soles_to_cents},
@@ -34,7 +39,10 @@ use crate::{
 
 use super::{
     confirm_attendance::{AttendanceRequest, AttendanceSummary},
-    order::{ConsumptionItem, Meal, Menu, add_to_cart, parse_ticket_count},
+    order::{
+        ConsumptionItem, EXCESS_PORTION_SURCHARGE_CENTS, EXCESS_PORTION_THRESHOLD, Meal, Menu,
+        add_to_cart, excess_portion_surcharge_cents, parse_ticket_count,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +115,29 @@ impl SearchableListItem for PickupChoice {
 
 type PickupChoices = SearchableVec<PickupChoice>;
 
+impl SearchableListItem for SpecialDish {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        format!("{} · {}", self.name, format_soles(self.price_cents)).into()
+    }
+
+    fn value(&self) -> &Self {
+        self
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        matches_search_terms(&normalize_text(&self.name), &normalize_text(query))
+    }
+}
+
+type SpecialDishChoices = SearchableVec<SpecialDish>;
+
+fn format_cents_input(cents: i64) -> String {
+    let abs = cents.unsigned_abs();
+    format!("{}.{:02}", abs / 100, abs % 100)
+}
+
 struct ActiveDraft {
     origin: AttendanceOrigin,
     pensioner_id: PensionerId,
@@ -117,9 +148,34 @@ struct ActiveDraft {
     special: bool,
     portions: u32,
     cart: Vec<ConsumptionItem>,
+    extra_surcharge_override: Option<bool>,
     third_party: bool,
     submitting: bool,
     error: Option<SharedString>,
+}
+
+impl ActiveDraft {
+    fn total_portions(&self) -> u32 {
+        self.cart
+            .iter()
+            .fold(0u32, |total, item| total.saturating_add(item.portions))
+    }
+
+    fn is_surcharge_eligible(&self) -> bool {
+        self.total_portions() > EXCESS_PORTION_THRESHOLD
+    }
+
+    fn is_surcharge_active(&self) -> bool {
+        self.is_surcharge_eligible() && self.extra_surcharge_override.unwrap_or(true)
+    }
+
+    fn effective_surcharge_cents(&self) -> i64 {
+        if self.is_surcharge_active() {
+            excess_portion_surcharge_cents(self.total_portions()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
 }
 
 pub struct AttendanceModal {
@@ -127,13 +183,15 @@ pub struct AttendanceModal {
     store: Entity<ComedorStore>,
     session: Entity<SessionState>,
     meal: Entity<SelectState<Vec<Meal>>>,
+    special_dish: Entity<ComboboxState<SpecialDishChoices>>,
+    special_dishes: Vec<SpecialDish>,
     special_price: Entity<InputState>,
     pickup: Entity<ComboboxState<PickupChoices>>,
     pickup_choices: Vec<PickupChoice>,
     pickup_name: Entity<InputState>,
     ticket_input: Entity<InputState>,
     draft: Option<ActiveDraft>,
-    _subscriptions: [Subscription; 7],
+    _subscriptions: [Subscription; 8],
 }
 
 impl EventEmitter<AttendanceModalEvent> for AttendanceModal {}
@@ -146,6 +204,16 @@ impl AttendanceModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let meal = cx.new(|cx| SelectState::new(Meal::ALL.to_vec(), None, window, cx));
+        let special_dish: Entity<ComboboxState<SpecialDishChoices>> = cx.new(|cx| {
+            ComboboxState::new(
+                SearchableVec::new(Vec::<SpecialDish>::new()),
+                vec![],
+                window,
+                cx,
+            )
+            .multiple(false)
+            .searchable(true)
+        });
         let special_price = cx.new(|cx| InputState::new(window, cx).placeholder("12.00"));
         let pickup = cx.new(|cx| {
             ComboboxState::new(SearchableVec::new(vec![]), vec![], window, cx)
@@ -167,6 +235,18 @@ impl AttendanceModal {
                 view.edit(cx, |_| {});
             }
         });
+        let special_dish_selected =
+            cx.subscribe_in(&special_dish, window, |view, combo, event, window, cx| {
+                if matches!(event, ComboboxEvent::Confirm(_)) {
+                    if let Some(dish) = combo.read(cx).selected_value() {
+                        let price_text = format_cents_input(dish.price_cents);
+                        view.special_price.update(cx, |input, cx| {
+                            input.set_value(price_text, window, cx);
+                        });
+                    }
+                    view.edit(cx, |_| {});
+                }
+            });
         let pickup_selected = cx.subscribe(&pickup, |view, _, event, cx| {
             if matches!(event, ComboboxEvent::Confirm(_)) {
                 view.edit(cx, |_| {});
@@ -186,6 +266,8 @@ impl AttendanceModal {
             store,
             session,
             meal,
+            special_dish,
+            special_dishes: Vec::new(),
             special_price,
             pickup,
             pickup_choices: Vec::new(),
@@ -196,6 +278,7 @@ impl AttendanceModal {
                 observe_store,
                 observe_session,
                 meal_changed,
+                special_dish_selected,
                 pickup_selected,
                 price_changed,
                 pickup_changed,
@@ -222,6 +305,12 @@ impl AttendanceModal {
         self.meal.update(cx, |select, cx| {
             select.set_selected_value(&Meal::for_hour(Local::now().hour()), window, cx);
         });
+        self.special_dishes.clear();
+        self.special_dish.update(cx, |combo, cx| {
+            combo.set_items(SearchableVec::new(vec![]), window, cx);
+            combo.set_selected_values(&[], window, cx);
+            combo.set_query("", window, cx);
+        });
         self.special_price
             .update(cx, |input, cx| input.set_value("12.00", window, cx));
         self.pickup.update(cx, |combo, cx| {
@@ -242,6 +331,7 @@ impl AttendanceModal {
             special: false,
             portions: 1,
             cart: Vec::new(),
+            extra_surcharge_override: None,
             third_party: false,
             submitting: false,
             error: None,
@@ -250,6 +340,23 @@ impl AttendanceModal {
         window.focus(&self.focus, cx);
         cx.notify();
         true
+    }
+
+    fn sync_special_dishes(
+        &mut self,
+        dishes: &[SpecialDish],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.special_dishes != dishes {
+            self.special_dishes = dishes.to_vec();
+            self.special_dish.update(cx, |combo, cx| {
+                let query = combo.query(cx);
+                combo.set_items(SearchableVec::new(dishes.to_vec()), window, cx);
+                combo.set_selected_values(&[], window, cx);
+                combo.set_query(query, window, cx);
+            });
+        }
     }
 
     fn sync_pickup_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,36 +452,51 @@ impl AttendanceModal {
         cx.notify();
     }
 
-    fn add_item(&mut self, cx: &mut Context<Self>) {
+    fn add_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(meal) = self.meal.read(cx).selected_value().copied() else {
             return;
         };
+        let selected_dish_name = self
+            .special_dish
+            .read(cx)
+            .selected_value()
+            .map(|dish| dish.name);
         let price =
             parse_soles_to_cents(&self.special_price.read(cx).value()).filter(|cents| *cents > 0);
+        let mut added_special = false;
         self.edit(cx, |draft| {
             let portions = std::mem::replace(&mut draft.portions, 1);
-            let menu = if draft.special {
+            let (menu, dish_name) = if draft.special {
                 let Some(unit_cents) = price else {
                     draft.error = Some("Ingresa un precio especial mayor a S/ 0.00.".into());
                     return;
                 };
-                Menu::Special { unit_cents }
+                added_special = true;
+                (Menu::Special { unit_cents }, selected_dish_name)
             } else {
-                Menu::Economic
+                (Menu::Economic, None)
             };
             if add_to_cart(
                 &mut draft.cart,
                 ConsumptionItem {
                     meal,
                     menu,
+                    dish_name,
                     portions,
                 },
             )
             .is_none()
             {
+                added_special = false;
                 draft.error = Some("La cantidad de raciones excede el límite permitido.".into());
             }
         });
+        if added_special {
+            self.special_dish.update(cx, |combo, cx| {
+                combo.set_selected_values(&[], window, cx);
+                combo.set_query("", window, cx);
+            });
+        }
     }
 
     fn set_tickets(&mut self, value: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -423,6 +545,7 @@ impl AttendanceModal {
             idempotency_key: draft.idempotency_key.clone(),
             pensioner_id: draft.pensioner_id,
             items: draft.cart.clone(),
+            extra_surcharge_cents: draft.effective_surcharge_cents(),
             picked_up_by,
             tickets_count,
             source: draft.origin.source(),
@@ -507,11 +630,31 @@ impl AttendanceModal {
             .border_color(palette.border)
             .child(
                 h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(Spacing::SM)
+                    .child(
+                        Label::new("Consumo")
+                            .text_size(Typography::SM)
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(if draft.special {
+                            "Plato especial"
+                        } else {
+                            "Menú económico"
+                        })
+                        .text_size(Typography::XS)
+                        .text_color(palette.muted_foreground),
+                    ),
+            )
+            .child(
+                h_flex()
                     .flex_wrap()
                     .items_center()
                     .gap(Spacing::SM)
                     .child(
-                        div().flex_1().min_w(px(132.)).child(
+                        div().flex_1().min_w(px(148.)).child(
                             Select::new(&self.meal)
                                 .id("attendance-meal")
                                 .small()
@@ -543,40 +686,80 @@ impl AttendanceModal {
                             })),
                     ),
             )
+            .when(draft.special, |card| {
+                let has_dishes = draft
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| !context.special_dishes.is_empty());
+                card.child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_end()
+                        .gap(Spacing::SM)
+                        .pt(Spacing::XXS)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(240.))
+                                .gap(Spacing::XXS)
+                                .child(
+                                    Label::new("Plato especial")
+                                        .text_size(Typography::XS)
+                                        .text_color(palette.muted_foreground),
+                                )
+                                .child(
+                                    Combobox::new(&self.special_dish)
+                                        .small()
+                                        .w_full()
+                                        .placeholder(if has_dishes {
+                                            "Buscar plato especial…"
+                                        } else {
+                                            "Sin platos en catálogo (precio manual)"
+                                        })
+                                        .search_placeholder("Escribe el nombre del plato…"),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(108.))
+                                .gap(Spacing::XXS)
+                                .child(
+                                    Label::new("Precio (S/)")
+                                        .text_size(Typography::XS)
+                                        .text_color(palette.muted_foreground),
+                                )
+                                .child(Input::new(&self.special_price).small().bg(palette.surface)),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_wrap()
                     .justify_between()
                     .items_center()
                     .gap(Spacing::SM)
+                    .pt(Spacing::XXS)
+                    .border_t_1()
+                    .border_color(palette.border)
                     .child(
                         h_flex()
-                            .flex_wrap()
-                            .gap(Spacing::SM)
                             .items_center()
-                            .when(draft.special, |row| {
-                                row.child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(Spacing::XS)
-                                        .child(
-                                            Label::new("Precio unitario (S/)")
-                                                .text_size(Typography::XS),
-                                        )
-                                        .child(
-                                            div().w(px(72.)).child(
-                                                Input::new(&self.special_price)
-                                                    .small()
-                                                    .bg(palette.surface),
-                                            ),
-                                        ),
-                                )
-                            })
+                            .gap(Spacing::SM)
+                            .child(
+                                Label::new("Raciones")
+                                    .text_size(Typography::XS)
+                                    .text_color(palette.muted_foreground),
+                            )
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap(Spacing::XS)
-                                    .child(Label::new("Raciones").text_size(Typography::XS))
+                                    .px(Spacing::XXS)
+                                    .py(px(2.))
+                                    .rounded(Radii::MD)
+                                    .bg(palette.surface)
+                                    .border_1()
+                                    .border_color(palette.border)
                                     .child(
                                         step_button("portions-down", false)
                                             .disabled(draft.portions <= 1)
@@ -587,7 +770,13 @@ impl AttendanceModal {
                                                 })
                                             })),
                                     )
-                                    .child(Label::new(draft.portions.to_string()).font_semibold())
+                                    .child(
+                                        div().min_w(px(22.)).flex().justify_center().child(
+                                            Label::new(draft.portions.to_string())
+                                                .text_size(Typography::SM)
+                                                .font_semibold(),
+                                        ),
+                                    )
                                     .child(
                                         step_button("portions-up", true)
                                             .disabled(draft.portions == u32::MAX)
@@ -611,146 +800,240 @@ impl AttendanceModal {
                             } else {
                                 "Agregar económico"
                             })
-                            .on_click(cx.listener(|view, _, _, cx| view.add_item(cx))),
+                            .on_click(cx.listener(|view, _, window, cx| view.add_item(window, cx))),
                     ),
             )
     }
 
     fn cart_panel(&self, draft: &ActiveDraft, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.dylan_theme().palette;
+        let total_portions: u32 = draft.cart.iter().map(|item| item.portions).sum();
+        let last_index = draft.cart.len().saturating_sub(1);
         v_flex()
-            .flex_shrink_0()
+            .size_full()
+            .p(Spacing::MD)
+            .gap(Spacing::SM)
+            .rounded(Radii::LG)
+            .bg(palette.surface_subtle)
+            .border_1()
+            .border_color(palette.border)
             .child(
-                Label::new("Carrito")
-                    .text_size(Typography::SM)
-                    .font_semibold(),
-            )
-            .children(draft.cart.iter().enumerate().map(|(index, item)| {
-                let unit = match item.menu {
-                    Menu::Economic => draft
-                        .context
-                        .as_ref()
-                        .map_or(0, |context| context.economic_price(item.meal)),
-                    Menu::Special { unit_cents } => unit_cents,
-                };
-                let subtotal = unit
-                    .checked_mul(i64::from(item.portions))
-                    .map(format_soles)
-                    .unwrap_or_else(|| "Importe fuera de rango".into());
                 h_flex()
-                    .w_full()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(Spacing::XS)
+                    .gap(Spacing::SM)
+                    .pb(Spacing::XS)
                     .border_b_1()
                     .border_color(palette.border)
-                    .py(Spacing::XS)
                     .child(
-                        v_flex()
-                            .gap(Spacing::XXS)
-                            .child(
-                                Label::new(format!(
-                                    "{} · {}",
-                                    item.meal.label(),
-                                    item.menu.label()
-                                ))
+                        Label::new("Carrito de consumos")
+                            .text_size(Typography::SM)
+                            .font_semibold(),
+                    )
+                    .child(StatusBadge::new(
+                        if total_portions > 0 {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Neutral
+                        },
+                        format!("{total_portions} rac."),
+                    )),
+            )
+            .when(draft.cart.is_empty(), |panel| {
+                panel.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h(px(140.))
+                        .items_center()
+                        .justify_center()
+                        .gap(Spacing::XXS)
+                        .px(Spacing::SM)
+                        .child(
+                            Label::new("Sin consumos agregados")
+                                .text_size(Typography::SM)
                                 .font_semibold()
-                                .text_size(Typography::SM),
-                            )
-                            .child(
-                                Label::new(format!("{} por ración", format_soles(unit)))
-                                    .text_size(Typography::XS)
-                                    .text_color(palette.muted_foreground),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(Spacing::XS)
-                            .child(
-                                step_button(("cart-down", index), false).on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.edit(cx, |draft| {
-                                            if let Some(item) = draft.cart.get_mut(index) {
-                                                if item.portions <= 1 {
-                                                    draft.cart.remove(index);
-                                                } else {
-                                                    item.portions -= 1;
-                                                }
-                                            }
-                                        });
-                                    },
-                                )),
-                            )
-                            .child(Label::new(item.portions.to_string()))
-                            .child(
-                                step_button(("cart-up", index), true)
-                                    .disabled(item.portions == u32::MAX)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.edit(cx, |draft| {
-                                            if let Some(item) = draft.cart.get_mut(index) {
-                                                item.portions = item.portions.saturating_add(1);
-                                            }
-                                        })
-                                    })),
-                            )
-                            .child(
-                                Label::new(subtotal)
-                                    .text_size(Typography::SM)
-                                    .font_semibold(),
-                            )
-                            .child(
-                                AppButton::new(("cart-remove", index))
-                                    .tertiary()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip("Quitar consumo")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.edit(cx, |draft| {
-                                            if index < draft.cart.len() {
-                                                draft.cart.remove(index);
-                                            }
-                                        })
-                                    })),
-                            ),
-                    )
-            }))
+                                .text_color(palette.muted_foreground),
+                        )
+                        .child(
+                            Label::new("Selecciona un menú y pulsa Agregar.")
+                                .text_size(Typography::XS)
+                                .text_color(palette.muted_foreground),
+                        ),
+                )
+            })
+            .when(!draft.cart.is_empty(), |panel| {
+                panel.child(
+                    v_flex()
+                        .id("attendance-cart-items")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(draft.cart.iter().enumerate().map(|(index, item)| {
+                            let unit = match item.menu {
+                                Menu::Economic => draft
+                                    .context
+                                    .as_ref()
+                                    .map_or(0, |context| context.economic_price(item.meal)),
+                                Menu::Special { unit_cents } => unit_cents,
+                            };
+                            let subtotal = unit
+                                .checked_mul(i64::from(item.portions))
+                                .map(format_soles)
+                                .unwrap_or_else(|| "Importe fuera de rango".into());
+                            v_flex()
+                                .w_full()
+                                .gap(Spacing::XS)
+                                .when(index < last_index, |row| {
+                                    row.border_b_1().border_color(palette.border)
+                                })
+                                .py(Spacing::XS)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(Spacing::XS)
+                                        .child(
+                                            Label::new(format!(
+                                                "{} · {}",
+                                                item.meal.label(),
+                                                item.display_menu_label()
+                                            ))
+                                            .font_semibold()
+                                            .text_size(Typography::SM),
+                                        )
+                                        .child(
+                                            Label::new(subtotal)
+                                                .text_size(Typography::SM)
+                                                .font_semibold(),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(Spacing::XS)
+                                        .child(
+                                            Label::new(format!("{} / rac.", format_soles(unit)))
+                                                .text_size(Typography::XS)
+                                                .text_color(palette.muted_foreground),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(Spacing::XS)
+                                                .child(
+                                                    step_button(("cart-down", index), false)
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.edit(cx, |draft| {
+                                                                    if let Some(item) =
+                                                                        draft.cart.get_mut(index)
+                                                                    {
+                                                                        if item.portions <= 1 {
+                                                                            draft
+                                                                                .cart
+                                                                                .remove(index);
+                                                                        } else {
+                                                                            item.portions -= 1;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(20.))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .child(
+                                                            Label::new(item.portions.to_string())
+                                                                .text_size(Typography::SM)
+                                                                .font_semibold(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    step_button(("cart-up", index), true)
+                                                        .disabled(item.portions == u32::MAX)
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.edit(cx, |draft| {
+                                                                    if let Some(item) =
+                                                                        draft.cart.get_mut(index)
+                                                                    {
+                                                                        item.portions = item
+                                                                            .portions
+                                                                            .saturating_add(1);
+                                                                    }
+                                                                })
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    AppButton::new(("cart-remove", index))
+                                                        .tertiary()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("Quitar consumo")
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.edit(cx, |draft| {
+                                                                    if index < draft.cart.len() {
+                                                                        draft.cart.remove(index);
+                                                                    }
+                                                                })
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                        })),
+                )
+            })
     }
 
     fn pickup_panel(&self, draft: &ActiveDraft, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.dylan_theme().palette;
-        h_flex()
-            .flex_wrap()
-            .items_start()
-            .flex_shrink_0()
+        v_flex()
+            .size_full()
+            .px(Spacing::MD)
+            .py(Spacing::SM)
             .gap(Spacing::SM)
-            .border_t_1()
+            .rounded(Radii::LG)
+            .bg(palette.surface_subtle)
+            .border_1()
             .border_color(palette.border)
-            .pt(Spacing::SM)
             .child(
-                div().flex_shrink_0().child(
-                    Switch::new("third-party-pickup")
-                        .small()
-                        .label("Recoge otra persona")
-                        .checked(draft.third_party)
-                        .on_change(cx.listener(|view, checked, window, cx| {
-                            view.edit(cx, |draft| draft.third_party = *checked);
-                            if *checked {
-                                view.sync_pickup_choices(window, cx);
-                                view.store
-                                    .update(cx, |store, cx| store.load_pensioners(false, cx));
-                            }
-                        })),
-                ),
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(Spacing::XS)
+                    .child(
+                        Switch::new("third-party-pickup")
+                            .small()
+                            .label("Recoge otra persona")
+                            .checked(draft.third_party)
+                            .on_change(cx.listener(|view, checked, window, cx| {
+                                view.edit(cx, |draft| draft.third_party = *checked);
+                                if *checked {
+                                    view.sync_pickup_choices(window, cx);
+                                    view.store
+                                        .update(cx, |store, cx| store.load_pensioners(false, cx));
+                                }
+                            })),
+                    ),
             )
             .when(draft.third_party, |panel| {
+                panel.child(self.pickup_name_field(cx))
+            })
+            .when(!draft.third_party, |panel| {
                 panel.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(240.))
-                        .max_w_full()
-                        .child(self.pickup_name_field(cx)),
+                    Label::new("Recoge el titular")
+                        .text_size(Typography::XS)
+                        .text_color(palette.muted_foreground),
                 )
             })
     }
@@ -808,33 +1091,37 @@ impl AttendanceModal {
                 .checked_mul(ticket_unit_cents)
                 .is_some();
         v_flex()
-            .flex_shrink_0()
-            .gap(Spacing::XS)
-            .border_t_1()
+            .size_full()
+            .px(Spacing::MD)
+            .py(Spacing::SM)
+            .gap(Spacing::SM)
+            .rounded(Radii::LG)
+            .bg(palette.surface_subtle)
+            .border_1()
             .border_color(palette.border)
-            .pt(Spacing::SM)
             .child(
                 h_flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(Spacing::SM)
+                    .gap(Spacing::XS)
                     .child(
-                        v_flex()
-                            .child(
-                                Label::new("Tickets físicos")
-                                    .text_size(Typography::SM)
-                                    .font_semibold(),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "{} por ticket",
-                                    format_soles(ticket_unit_cents)
-                                ))
-                                .text_size(Typography::XS)
-                                .text_color(palette.muted_foreground),
-                            ),
+                        Label::new("Tickets físicos")
+                            .text_size(Typography::SM)
+                            .font_semibold(),
                     )
+                    .child(
+                        Label::new(format!("{} / ticket", format_soles(ticket_unit_cents)))
+                            .text_size(Typography::XS)
+                            .text_color(palette.muted_foreground),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(Spacing::XS)
                     .child(
                         h_flex()
                             .items_center()
@@ -847,9 +1134,9 @@ impl AttendanceModal {
                                     })),
                             )
                             .child(
-                                div()
-                                    .w(px(64.))
-                                    .child(Input::new(&self.ticket_input).small()),
+                                div().w(px(64.)).child(
+                                    Input::new(&self.ticket_input).small().bg(palette.surface),
+                                ),
                             )
                             .child(
                                 step_button("tickets-up", true)
@@ -857,19 +1144,19 @@ impl AttendanceModal {
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.set_tickets(count.saturating_add(1), window, cx)
                                     })),
-                            )
-                            .when(count > 0, |row| {
-                                row.child(
-                                    AppButton::new("tickets-zero")
-                                        .tertiary()
-                                        .xsmall()
-                                        .label("Quitar abono")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.set_tickets(0, window, cx)
-                                        })),
-                                )
-                            }),
-                    ),
+                            ),
+                    )
+                    .when(count > 0, |row| {
+                        row.child(
+                            AppButton::new("tickets-zero")
+                                .tertiary()
+                                .xsmall()
+                                .label("Quitar")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.set_tickets(0, window, cx)
+                                })),
+                        )
+                    }),
             )
             .when(tickets.is_none(), |panel| {
                 panel.child(
@@ -886,10 +1173,95 @@ impl AttendanceModal {
                 )
             })
     }
+
+    fn surcharge_panel(&self, draft: &ActiveDraft, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = cx.dylan_theme().palette;
+        let total_portions = draft.total_portions();
+        let eligible = draft.is_surcharge_eligible();
+        let active = draft.is_surcharge_active();
+        let surcharge_cents = draft.effective_surcharge_cents();
+        let (badge_tone, badge_label, subtitle) = if !eligible {
+            (
+                StatusTone::Neutral,
+                "Sin recargo".to_string(),
+                format!(
+                    "Se activa automáticamente desde {} raciones (+{} c/u).",
+                    EXCESS_PORTION_THRESHOLD + 1,
+                    format_soles(EXCESS_PORTION_SURCHARGE_CENTS),
+                ),
+            )
+        } else if active {
+            (
+                StatusTone::Warning,
+                format!("+{}", format_soles(surcharge_cents)),
+                format!(
+                    "{total_portions} raciones: +{} por cada ración desde la 3.ª.",
+                    format_soles(EXCESS_PORTION_SURCHARGE_CENTS),
+                ),
+            )
+        } else {
+            (
+                StatusTone::Neutral,
+                "Sin recargo".to_string(),
+                "Desactivado manualmente para este pensionista.".to_string(),
+            )
+        };
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(Spacing::SM)
+            .px(Spacing::MD)
+            .py(Spacing::SM)
+            .rounded(Radii::LG)
+            .bg(palette.surface_subtle)
+            .border_1()
+            .border_color(if active {
+                palette.warning.border
+            } else {
+                palette.border
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .gap(Spacing::XXS)
+                    .child(
+                        Switch::new("excess-portion-surcharge")
+                            .small()
+                            .label("Recargo por cantidad (> 2 rac.)")
+                            .checked(active)
+                            .disabled(!eligible)
+                            .on_change(cx.listener(|view, checked, _, cx| {
+                                view.edit(cx, |draft| {
+                                    draft.extra_surcharge_override = Some(*checked);
+                                });
+                            })),
+                    )
+                    .child(
+                        Label::new(subtitle)
+                            .text_size(Typography::XS)
+                            .text_color(palette.muted_foreground),
+                    ),
+            )
+            .child(StatusBadge::new(badge_tone, badge_label))
+    }
 }
 
 impl Render for AttendanceModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(dishes) = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.context.as_ref())
+            .map(|context| &context.special_dishes)
+            .filter(|dishes| self.special_dishes != dishes.as_slice())
+            .cloned()
+        {
+            self.sync_special_dishes(&dishes, window, cx);
+        }
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
@@ -905,21 +1277,30 @@ impl Render for AttendanceModal {
         );
         let metadata = [
             draft.pensioner_id.code(),
-            pensioner.map_or_else(String::new, |pensioner| pensioner.dni.clone()),
-            draft.origin.source().label().into(),
+            pensioner
+                .filter(|pensioner| !pensioner.dni.is_empty())
+                .map_or_else(String::new, |pensioner| format!("DNI {}", pensioner.dni)),
         ]
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
+        let origin_label = draft.origin.source().label();
+        let origin_tone = match draft.origin {
+            AttendanceOrigin::Identification => StatusTone::Success,
+            AttendanceOrigin::GlobalSearch => StatusTone::Neutral,
+        };
+        let initials = pensioner_initials(&name);
         let balance = pensioner.map_or(0, |pensioner| pensioner.balance_cents);
         let tickets = parse_ticket_count(&self.ticket_input.read(cx).value());
+        let extra_surcharge_cents = draft.effective_surcharge_cents();
         let summary = tickets.zip(context).map(|(count, context)| {
-            AttendanceSummary::calculate_with_prices(
+            AttendanceSummary::calculate_with_prices_and_surcharge(
                 balance,
                 &draft.cart,
                 count,
                 ticket_unit_cents,
+                extra_surcharge_cents,
                 |meal| context.economic_price(meal),
             )
         });
@@ -936,11 +1317,11 @@ impl Render for AttendanceModal {
         let modal = v_flex()
             .id("attendance-card")
             .occlude()
-            .w(px(584.))
+            .w(px(880.))
             .max_w(viewport.width - Spacing::SM * 2.)
             .max_h(viewport.height - Spacing::SM * 2.)
             .gap(Spacing::MD)
-            .p(Spacing::MD)
+            .p(Spacing::LG)
             .rounded(Radii::XL)
             .bg(palette.surface)
             .border_1()
@@ -952,24 +1333,54 @@ impl Render for AttendanceModal {
                     .w_full()
                     .items_start()
                     .justify_between()
-                    .gap(Spacing::XS)
+                    .gap(Spacing::SM)
+                    .pb(Spacing::SM)
+                    .border_b_1()
+                    .border_color(palette.border)
                     .flex_shrink_0()
                     .child(
-                        v_flex()
+                        h_flex()
                             .min_w_0()
-                            .gap(Spacing::XXS)
+                            .items_center()
+                            .gap(Spacing::SM)
                             .child(
-                                Label::new("Atención automática")
-                                    .text_size(Typography::LG)
-                                    .font_bold(),
+                                div()
+                                    .size(px(40.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(palette.neutral.tint)
+                                    .border_1()
+                                    .border_color(palette.neutral.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Label::new(initials)
+                                            .text_size(Typography::SM)
+                                            .font_bold()
+                                            .text_color(palette.foreground),
+                                    ),
                             )
                             .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_x(Spacing::SM)
+                                v_flex()
+                                    .min_w_0()
+                                    .gap(Spacing::XXS)
                                     .child(
-                                        Label::new(name).text_size(Typography::SM).font_semibold(),
+                                        Label::new("Atención automática")
+                                            .text_size(Typography::XS)
+                                            .text_color(palette.muted_foreground),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(Spacing::XS)
+                                            .child(
+                                                Label::new(name)
+                                                    .text_size(Typography::LG)
+                                                    .font_bold(),
+                                            )
+                                            .child(StatusBadge::new(origin_tone, origin_label)),
                                     )
                                     .child(
                                         Label::new(metadata)
@@ -1007,12 +1418,49 @@ impl Render for AttendanceModal {
                             .w_full()
                             .overflow_y_scroll()
                             .gap(Spacing::SM)
-                            .child(self.consumption_picker(draft, cx))
-                            .when(!draft.cart.is_empty(), |body| {
-                                body.child(self.cart_panel(draft, cx))
-                            })
-                            .child(self.pickup_panel(draft, cx))
-                            .child(self.ticket_panel(tickets, ticket_unit_cents, cash_open, cx))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .items_stretch()
+                                    .gap(Spacing::MD)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(440.))
+                                            .gap(Spacing::SM)
+                                            .child(self.consumption_picker(draft, cx))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .flex_wrap()
+                                                    .items_stretch()
+                                                    .gap(Spacing::SM)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(210.))
+                                                            .child(self.pickup_panel(draft, cx)),
+                                                    )
+                                                    .child(div().flex_1().min_w(px(210.)).child(
+                                                        self.ticket_panel(
+                                                            tickets,
+                                                            ticket_unit_cents,
+                                                            cash_open,
+                                                            cx,
+                                                        ),
+                                                    )),
+                                            )
+                                            .child(self.surcharge_panel(draft, cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(310.))
+                                            .flex_shrink_0()
+                                            .max_w_full()
+                                            .child(self.cart_panel(draft, cx)),
+                                    ),
+                            )
                             .when_some(
                                 summary.as_ref().and_then(|value| value.as_ref().err()),
                                 |body, error| {
@@ -1112,7 +1560,7 @@ impl Render for AttendanceModal {
                         .focus_handle(cx)
                         .is_focused(window)
                     {
-                        view.add_item(cx);
+                        view.add_item(window, cx);
                     } else if can_submit
                         && (view.focus.is_focused(window)
                             || [&view.ticket_input, &view.pickup_name]
@@ -1149,19 +1597,49 @@ fn step_button(id: impl Into<ElementId>, up: bool) -> AppButton {
 
 fn balance_summary(balance: i64, summary: AttendanceSummary, cx: &App) -> impl IntoElement {
     let palette = cx.dylan_theme().palette;
-    let (projected_label, foreground) = match summary.projected_balance_cents.cmp(&0) {
-        std::cmp::Ordering::Less => ("Deuda resultante", palette.error.foreground),
-        std::cmp::Ordering::Equal => ("Saldo al día", palette.foreground),
-        std::cmp::Ordering::Greater => ("Saldo a favor", palette.success.foreground),
-    };
+    let (projected_label, projected_fg, projected_bg, projected_border) =
+        match summary.projected_balance_cents.cmp(&0) {
+            std::cmp::Ordering::Less => (
+                "Deuda resultante",
+                palette.error.foreground,
+                palette.error.tint,
+                palette.error.border,
+            ),
+            std::cmp::Ordering::Equal => (
+                "Saldo al día",
+                palette.foreground,
+                palette.neutral.tint,
+                palette.neutral.border,
+            ),
+            std::cmp::Ordering::Greater => (
+                "Saldo a favor",
+                palette.success.foreground,
+                palette.success.tint,
+                palette.success.border,
+            ),
+        };
     let totals = [
         (
             "Saldo anterior".into(),
             format_soles(balance),
-            palette.foreground,
+            if balance < 0 {
+                palette.error.foreground
+            } else if balance > 0 {
+                palette.success.foreground
+            } else {
+                palette.foreground
+            },
         ),
         (
-            format!("Consumo · {} rac.", summary.breakfasts + summary.lunches),
+            if summary.surcharge_cents > 0 {
+                format!(
+                    "Consumo · {} rac. (+{})",
+                    summary.breakfasts + summary.lunches,
+                    format_soles(summary.surcharge_cents),
+                )
+            } else {
+                format!("Consumo · {} rac.", summary.breakfasts + summary.lunches)
+            },
             format_soles(summary.consumption_cents),
             palette.foreground,
         ),
@@ -1170,23 +1648,24 @@ fn balance_summary(balance: i64, summary: AttendanceSummary, cx: &App) -> impl I
             format_soles(summary.ticket_amount_cents),
             palette.foreground,
         ),
-        (
-            projected_label.into(),
-            format_soles(summary.projected_balance_cents.saturating_abs()),
-            foreground,
-        ),
     ];
 
     h_flex()
         .flex_wrap()
+        .items_stretch()
         .gap(Spacing::SM)
         .p(Spacing::SM)
         .rounded(Radii::LG)
         .bg(palette.surface_subtle)
+        .border_1()
+        .border_color(palette.border)
         .children(totals.map(|(label, amount, foreground)| {
             v_flex()
                 .flex_1()
-                .min_w(px(104.))
+                .min_w(px(108.))
+                .justify_center()
+                .px(Spacing::XS)
+                .gap(Spacing::XXS)
                 .child(
                     Label::new(label)
                         .text_size(Typography::XS)
@@ -1199,11 +1678,67 @@ fn balance_summary(balance: i64, summary: AttendanceSummary, cx: &App) -> impl I
                         .text_color(foreground),
                 )
         }))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(124.))
+                .justify_center()
+                .px(Spacing::SM)
+                .py(Spacing::XS)
+                .gap(Spacing::XXS)
+                .rounded(Radii::MD)
+                .bg(projected_bg)
+                .border_1()
+                .border_color(projected_border)
+                .child(
+                    Label::new(projected_label)
+                        .text_size(Typography::XS)
+                        .text_color(palette.muted_foreground),
+                )
+                .child(
+                    Label::new(format_soles(
+                        summary.projected_balance_cents.saturating_abs(),
+                    ))
+                    .text_size(Typography::SM)
+                    .font_bold()
+                    .text_color(projected_fg),
+                ),
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PickupChoice, SearchableListItem};
+    use super::{
+        ActiveDraft, AttendanceOrigin, ConsumptionItem, Meal, Menu, PensionerId, PickupChoice,
+        SearchableListItem, SpecialDish, format_cents_input,
+    };
+
+    fn sample_draft(portions: u32) -> ActiveDraft {
+        ActiveDraft {
+            origin: AttendanceOrigin::GlobalSearch,
+            pensioner_id: PensionerId(1),
+            idempotency_key: "test-key".into(),
+            context: None,
+            loading_context: false,
+            pending_request: None,
+            special: false,
+            portions: 1,
+            cart: if portions > 0 {
+                vec![ConsumptionItem {
+                    meal: Meal::Lunch,
+                    menu: Menu::Economic,
+                    dish_name: None,
+                    portions,
+                }]
+            } else {
+                Vec::new()
+            },
+            extra_surcharge_override: None,
+            third_party: false,
+            submitting: false,
+            error: None,
+        }
+    }
 
     #[test]
     fn pickup_search_keeps_manual_entry_available_when_no_name_matches() {
@@ -1212,5 +1747,47 @@ mod tests {
         assert!(registered.matches("quispe lucia"));
         assert!(!registered.matches("María Ramos"));
         assert!(PickupChoice::Other.matches("María Ramos"));
+    }
+
+    #[test]
+    fn special_dish_combobox_matches_names_and_formats_price_input() {
+        let aji = SpecialDish {
+            id: 1,
+            name: "Ají de gallina".into(),
+            price_cents: 1400,
+        };
+
+        assert!(aji.matches("aji gallina"));
+        assert!(!aji.matches("ceviche"));
+        assert_eq!(aji.title().as_ref(), "Ají de gallina · S/ 14.00");
+        assert_eq!(format_cents_input(1350), "13.50");
+        assert_eq!(format_cents_input(1600), "16.00");
+    }
+
+    #[test]
+    fn excess_surcharge_auto_activates_above_two_and_respects_cashier_override_per_draft() {
+        let mut first = sample_draft(2);
+        assert!(!first.is_surcharge_eligible());
+        assert!(!first.is_surcharge_active());
+        assert_eq!(first.effective_surcharge_cents(), 0);
+
+        first.cart[0].portions = 3;
+        assert!(first.is_surcharge_eligible());
+        assert!(first.is_surcharge_active());
+        assert_eq!(first.effective_surcharge_cents(), 100);
+
+        first.cart[0].portions = 5;
+        assert!(first.is_surcharge_active());
+        assert_eq!(first.effective_surcharge_cents(), 300);
+
+        // El cajero apaga el Switch manualmente para este pensionista: queda sin recargo.
+        first.extra_surcharge_override = Some(false);
+        assert!(!first.is_surcharge_active());
+        assert_eq!(first.effective_surcharge_cents(), 0);
+
+        // Al abrir una nueva atención para otro pensionista, vuelve a activarse automáticamente (> 2).
+        let second = sample_draft(4);
+        assert!(second.is_surcharge_active());
+        assert_eq!(second.effective_surcharge_cents(), 200);
     }
 }

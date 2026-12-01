@@ -382,9 +382,11 @@ mod tests {
                 .map(|(meal, menu, portions)| ConsumptionItem {
                     meal,
                     menu,
+                    dish_name: None,
                     portions,
                 })
                 .to_vec(),
+                extra_surcharge_cents: 0,
                 picked_up_by: Some("María Ramos".into()),
                 tickets_count: 2,
                 source: SelectionSource::GlobalSearch,

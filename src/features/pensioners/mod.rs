@@ -7,9 +7,10 @@ mod table;
 
 use gpui_kit::{
     component::{
-        Icon, IconName, Sizable as _, StyledExt as _, h_flex,
+        Icon, IconName, IndexPath, Sizable as _, StyledExt as _, h_flex,
         input::{Input, InputEvent, InputState},
         label::Label,
+        select::{SelectEvent, SelectState},
         table::{DataTable, TableState},
         v_flex,
     },
@@ -31,6 +32,7 @@ use crate::{
 };
 
 use self::{
+    detail::{DetailTab, DetailTables, MonthChoice},
     model::{Pensioner, PensionerFilter, PensionerId, search_pensioners},
     table::PensionersTable,
 };
@@ -72,9 +74,13 @@ pub struct PensionersView {
     session: Entity<SessionState>,
     search_input: Entity<InputState>,
     table: Entity<TableState<PensionersTable>>,
+    detail_tables: DetailTables,
+    detail_tab: DetailTab,
+    detail_month: MonthChoice,
+    detail_month_select: Entity<SelectState<Vec<MonthChoice>>>,
     filter: PensionerFilter,
     selected: Option<SelectedPensioner>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl EventEmitter<PensionersEvent> for PensionersView {}
@@ -100,11 +106,31 @@ impl PensionersView {
                 .cell_selectable(false)
         });
 
+        let detail_tables = DetailTables::new(window, cx);
+        let detail_month = MonthChoice::current();
+        let detail_month_select = cx.new(|cx| {
+            SelectState::new(
+                MonthChoice::recent_months(detail_month),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+
         let observe_store = cx.observe(&store, |view, _, cx| view.sync_table(cx));
         let observe_session = cx.observe(&session, |view, _, cx| view.sync_table(cx));
         let subscription = cx.subscribe(&search_input, |view, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 view.sync_table(cx);
+            }
+        });
+        let month_subscription = cx.subscribe(&detail_month_select, |view, _, event, cx| {
+            if let SelectEvent::Confirm(Some(choice)) = event {
+                if view.detail_month != *choice {
+                    view.detail_month = *choice;
+                    view.sync_detail_tables(cx);
+                    cx.notify();
+                }
             }
         });
 
@@ -114,9 +140,18 @@ impl PensionersView {
             session,
             search_input,
             table,
+            detail_tables,
+            detail_tab: DetailTab::Consumptions,
+            detail_month,
+            detail_month_select,
             filter: PensionerFilter::All,
             selected: None,
-            _subscriptions: [observe_store, observe_session, subscription],
+            _subscriptions: [
+                observe_store,
+                observe_session,
+                subscription,
+                month_subscription,
+            ],
         }
     }
 
@@ -127,6 +162,8 @@ impl PensionersView {
     pub fn set_selected(&mut self, selected: Option<SelectedPensioner>, cx: &mut Context<Self>) {
         if self.selected != selected {
             self.selected = selected;
+            self.detail_tab = DetailTab::Consumptions;
+            self.sync_detail_tables(cx);
             cx.notify();
         }
     }
@@ -171,6 +208,7 @@ impl PensionersView {
             table.delegate_mut().set_rows(rows, permissions);
             cx.notify();
         });
+        self.sync_detail_tables(cx);
         cx.notify();
     }
 
@@ -178,11 +216,22 @@ impl PensionersView {
         let palette = cx.dylan_theme().palette;
         let count = self.table.read(cx).delegate().len();
         let store = self.store.read(cx);
-        let total = store.ledger().pensioners().len();
+        let catalog = store.ledger().pensioners();
+        let total = catalog.len();
+        let active_count = catalog.iter().filter(|p| p.active).count();
+        let inactive_count = total.saturating_sub(active_count);
+        let enrolled_count = catalog.iter().filter(|p| p.fingerprint_enrolled).count();
         let load = store.pensioners_load();
         let permissions = self.session.read(cx).pensioner_permissions();
         let filtered = self.filter != PensionerFilter::All
             || !self.search_input.read(cx).value().trim().is_empty();
+
+        let filter_count = |filter: PensionerFilter| match filter {
+            PensionerFilter::All => total,
+            PensionerFilter::Active => active_count,
+            PensionerFilter::Inactive => inactive_count,
+            PensionerFilter::Enrolled => enrolled_count,
+        };
 
         v_flex()
             .size_full()
@@ -190,32 +239,65 @@ impl PensionersView {
             .gap(Spacing::MD)
             .child(
                 h_flex()
+                    .w_full()
                     .flex_wrap()
-                    .gap(Spacing::SM)
+                    .gap(Spacing::MD)
                     .justify_between()
                     .items_center()
+                    .p(Spacing::LG)
+                    .rounded(Radii::LG)
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
                     .child(
                         v_flex()
+                            .min_w_0()
                             .gap(Spacing::XS)
                             .child(
-                                Label::new("Pensionistas")
-                                    .text_size(Typography::PAGE_TITLE)
-                                    .font_bold(),
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(Spacing::SM)
+                                    .child(
+                                        Label::new("Pensionistas")
+                                            .text_size(Typography::PAGE_TITLE)
+                                            .font_bold()
+                                            .text_color(palette.foreground),
+                                    )
+                                    .when(load == DataLoad::Ready, |row| {
+                                        row.child(StatusBadge::new(
+                                            StatusTone::Neutral,
+                                            format!("{total} registrados"),
+                                        ))
+                                        .child(StatusBadge::new(
+                                            StatusTone::Success,
+                                            format!("{active_count} activos"),
+                                        ))
+                                        .child(StatusBadge::new(
+                                            StatusTone::Info,
+                                            format!("{enrolled_count} con huella"),
+                                        ))
+                                    }),
                             )
                             .when(load == DataLoad::Ready, |header| {
                                 header.child(
-                                    Label::new(format!("{count} de {total} pensionistas"))
-                                        .text_size(Typography::SM)
-                                        .text_color(palette.muted_foreground),
+                                    Label::new(if filtered {
+                                        format!("Mostrando {count} de {total} pensionistas")
+                                    } else {
+                                        "Padrón general, estado biométrico y saldo de cada pensionista.".to_string()
+                                    })
+                                    .text_size(Typography::SM)
+                                    .text_color(palette.muted_foreground),
                                 )
                             })
                             .when(load == DataLoad::Loading, |header| {
-                                header.child(loading::line("pensioner-count-loading", px(132.)))
+                                header.child(loading::line("pensioner-count-loading", px(180.)))
                             }),
                     )
                     .when(permissions.create, |header| {
                         header.child(
                             AppButton::new("new-pensioner")
+                                .primary()
                                 .icon(IconName::Plus)
                                 .label("Nuevo pensionista")
                                 .on_click(cx.listener(|view, _, window, cx| {
@@ -236,44 +318,73 @@ impl PensionersView {
                     .overflow_hidden()
                     .child(
                         h_flex()
+                            .w_full()
                             .p(Spacing::MD)
                             .gap(Spacing::SM)
                             .items_center()
+                            .justify_between()
                             .flex_wrap()
-                            .children(PensionerFilter::ALL.map(|filter| {
-                                let button = AppButton::new(SharedString::from(format!(
-                                    "pensioner-filter-{filter:?}"
-                                )))
-                                .small()
-                                .label(filter.label())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.filter = filter;
-                                    view.sync_table(cx);
-                                }));
-                                if self.filter == filter {
-                                    button.primary()
-                                } else {
-                                    button.secondary()
-                                }
-                            }))
+                            .border_b_1()
+                            .border_color(palette.border)
                             .child(
-                                div().flex_1().min_w(px(200.)).child(
-                                    Input::new(&self.search_input)
-                                        .cleanable(true)
-                                        .prefix(Icon::new(IconName::Search).small()),
-                                ),
-                            )
-                            .when(filtered, |toolbar| {
-                                toolbar.child(
-                                    AppButton::new("clear-pensioner-filters")
-                                        .tertiary()
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(Spacing::XXS)
+                                    .p(Spacing::XXS)
+                                    .rounded(Radii::MD)
+                                    .bg(palette.surface_subtle)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .children(PensionerFilter::ALL.map(|filter| {
+                                        let label = if load == DataLoad::Ready {
+                                            format!("{} ({})", filter.label(), filter_count(filter))
+                                        } else {
+                                            filter.label().to_string()
+                                        };
+                                        let button = AppButton::new(SharedString::from(format!(
+                                            "pensioner-filter-{filter:?}"
+                                        )))
                                         .small()
-                                        .label("Limpiar")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.clear_filters(window, cx)
-                                        })),
-                                )
-                            }),
+                                        .label(label)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.filter = filter;
+                                            view.sync_table(cx);
+                                        }));
+                                        if self.filter == filter {
+                                            button.primary()
+                                        } else {
+                                            button.tertiary()
+                                        }
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(Spacing::XS)
+                                    .child(
+                                        div().w(px(300.)).max_w_full().child(
+                                            Input::new(&self.search_input)
+                                                .small()
+                                                .cleanable(true)
+                                                .rounded(Radii::MD)
+                                                .bg(palette.surface)
+                                                .prefix(Icon::new(IconName::Search).xsmall()),
+                                        ),
+                                    )
+                                    .when(filtered, |toolbar| {
+                                        toolbar.child(
+                                            AppButton::new("clear-pensioner-filters")
+                                                .tertiary()
+                                                .small()
+                                                .label("Limpiar")
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.clear_filters(window, cx)
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         div().flex_1().min_h_0().min_w_0().child(match load {
@@ -355,4 +466,21 @@ fn profile_metadata(pensioner: &Pensioner) -> Vec<String> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+pub(crate) fn pensioner_initials(full_name: &str) -> String {
+    let mut chars = full_name
+        .split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .map(|ch| ch.to_uppercase().to_string());
+    match (chars.next(), chars.next()) {
+        (Some(a), Some(b)) => format!("{a}{b}"),
+        (Some(_), None) => full_name
+            .trim()
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_uppercase(),
+        _ => "P".to_string(),
+    }
 }

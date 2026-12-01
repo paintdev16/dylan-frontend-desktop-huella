@@ -247,13 +247,23 @@ impl Render for ConsumptionsView {
                                                 Label::new(format!(
                                                     "{} · {} · {} × {}",
                                                     item.meal.label(),
-                                                    item.menu.label(),
+                                                    item.display_menu_label(),
                                                     item.portions,
                                                     format_soles(*price),
                                                 ))
                                                 .text_size(Typography::XS)
                                                 .text_color(palette.muted_foreground)
                                             }))
+                                            .when(record.extra_surcharge_cents > 0, |row| {
+                                                row.child(
+                                                    Label::new(format!(
+                                                        "Recargo por cantidad: +{}",
+                                                        format_soles(record.extra_surcharge_cents)
+                                                    ))
+                                                    .text_size(Typography::XS)
+                                                    .text_color(palette.warning.foreground),
+                                                )
+                                            })
                                             .when_some(record.picked_up_by, |row, name| {
                                                 row.child(
                                                     Label::new(format!("Recogido por: {name}"))
